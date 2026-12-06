@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}完整改判与作废长表 · 八队单败记分台{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('history') }}">← 返回改判溯源筛选页</a></p>
+<h1>改判与作废记录（完整长表）</h1>
+<p class="muted">
+  这里是整届赛事的两张全量表，按存档/改判 id 倒序。查“某场为什么作废”推荐使用
+  <a href="{{ url_for('history') }}">改判溯源页</a>：按被作废的下游场次筛选，逐笔聚合改判与其全部作废存档。
+</p>
+
+<section class="card">
+  <h2>作废/改判前的赛果存档</h2>
+  {% if rows %}
+  <table>
+    <thead>
+      <tr><th>场次</th><th>尝试</th><th>当时对阵</th><th>当时赛果</th><th>原状态</th><th>事件</th><th>原因</th><th>时间</th></tr>
+    </thead>
+    <tbody>
+      {% for h in rows %}
+      <tr class="{{ 'void-row' if h.event_type == 'invalidated' else '' }}">
+        <td><a href="{{ url_for('match_detail', match_id=h.match_id, **{'try': h.try_no}) }}">《{{ h.match_label }}》</a></td>
+        <td>{{ h.try_no }}</td>
+        <td>{% if h.team1_name %}{{ h.team1_name }}{% else %}待定{% endif %} vs {% if h.team2_name %}{{ h.team2_name }}{% else %}待定{% endif %}</td>
+        <td>{% if h.winner_name %}{{ h.winner_name }} 胜{% else %}—{% endif %}</td>
+        <td>{{ status_label.get(h.status_at_end, h.status_at_end) }}</td>
+        <td>{{ '原赛果作废' if h.event_type == 'invalidated' else '改判前赛果' }}</td>
+        <td>{{ h.reason or '—' }}{% if h.caused_by_label %}（由《{{ h.caused_by_label }}》引发）{% endif %}</td>
+        <td>{{ h.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无记录。所有已开场/已结束的作废场次都会在这里留档。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>裁判改判决定</h2>
+  {% if decisions %}
+  <table>
+    <thead><tr><th>时间</th><th>场次</th><th>尝试</th><th>原胜方</th><th>新胜方</th><th>理由</th></tr></thead>
+    <tbody>
+      {% for d in decisions %}
+      <tr>
+        <td>{{ d.created_at }}</td>
+        <td><a href="{{ url_for('match_detail', match_id=d.match_id, **{'try': d.try_no}) }}">《{{ d.match_label }}》</a></td>
+        <td>{{ d.try_no }}</td>
+        <td>{{ d.old_name }}</td>
+        <td>{{ d.new_name }}</td>
+        <td>{{ d.note or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无改判。</p>
+  {% endif %}
+</section>
+{% endblock %}

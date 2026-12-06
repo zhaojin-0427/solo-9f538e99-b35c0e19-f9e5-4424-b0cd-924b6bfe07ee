@@ -1,55 +1,162 @@
 {% extends "base.html" %}
-{% block title %}改判与作废记录 · 八队单败记分台{% endblock %}
+{% block title %}改判溯源 · 八队单败记分台{% endblock %}
 {% block content %}
-<h1>改判与作废记录</h1>
+<h1>改判溯源：按被作废的下游场次查改判</h1>
+<p class="muted">
+  裁判在决赛（或任意下游场次）存档页发现“本场为什么作废”时，不用再翻整届赛事的两张长表：
+  选择被作废的下游场次，页面只列出<strong>真正作废过该场存档的改判</strong>，
+  并逐笔给出改判本身、改判前赛果、以及该笔改判作废的全部下游存档；每条记录都可点进原存档页。
+  列表按改判入账顺序（<code>decisions.id</code>）倒序，每页最多 {{ page_size }} 笔，使用游标翻页。
+</p>
 
-<section class="card">
-  <h2>作废/改判前的赛果存档</h2>
-  {% if rows %}
-  <table>
-    <thead>
-      <tr><th>场次</th><th>尝试</th><th>当时对阵</th><th>当时赛果</th><th>原状态</th><th>事件</th><th>原因</th><th>时间</th></tr>
-    </thead>
-    <tbody>
-      {% for h in rows %}
-      <tr class="{{ 'void-row' if h.event_type == 'invalidated' else '' }}">
-        <td><a href="{{ url_for('match_detail', match_id=h.match_id, **{'try': h.try_no}) }}">《{{ h.match_label }}》</a></td>
-        <td>{{ h.try_no }}</td>
-        <td>{% if h.team1_name %}{{ h.team1_name }}{% else %}待定{% endif %} vs {% if h.team2_name %}{{ h.team2_name }}{% else %}待定{% endif %}</td>
-        <td>{% if h.winner_name %}{{ h.winner_name }} 胜{% else %}—{% endif %}</td>
-        <td>{{ status_label.get(h.status_at_end, h.status_at_end) }}</td>
-        <td>{{ '原赛果作废' if h.event_type == 'invalidated' else '改判前赛果' }}</td>
-        <td>{{ h.reason or '—' }}{% if h.caused_by_label %}（由《{{ h.caused_by_label }}》引发）{% endif %}</td>
-        <td>{{ h.created_at }}</td>
-      </tr>
+<form class="card filter-bar" method="get" action="{{ url_for('history') }}">
+  <label class="filter-label" for="voided">被作废的下游场次</label>
+  <select id="voided" name="voided">
+    <option value="">全部改判（不按下游场次筛选）</option>
+    {% for m in match_options %}
+    <option value="{{ m.id }}" {% if voided_id == m.id %}selected{% endif %}>
+      《{{ m.label }}》{% if void_counts.get(m.id) %}（{{ void_counts[m.id] }} 条作废存档）{% endif %}
+    </option>
+    {% endfor %}
+  </select>
+  <button class="btn primary" type="submit">筛选改判</button>
+  {% if voided_id %}
+  <a class="btn" href="{{ url_for('history') }}">清除筛选</a>
+  {% endif %}
+  <a class="btn" href="{{ url_for('history_raw') }}">完整两张长表（旧版全量视图）</a>
+</form>
+
+<p class="history-summary">
+  {% if voided_id and selected_match %}
+  筛选条件：被作废场次 <strong>《{{ selected_match.label }}》</strong>；
+  {% endif %}
+  命中 <strong>{{ total }}</strong> 笔改判，本页显示第 {{ range_start }}–{{ range_end }} 笔
+  （按改判入账顺序倒序；同秒多笔也按入账 id 各归各）。
+</p>
+
+<h2 class="section-heading">裁判改判决定（逐笔展开改判前赛果与全部作废存档）</h2>
+
+{% for g in groups %}
+{% set d = g.decision %}
+<section class="card decision-group"
+         data-decision-id="{{ d.id }}"
+         data-decision-match="{{ d.match_id }}"
+         data-decision-try="{{ d.try_no }}">
+  <header class="dg-head">
+    <h2>
+      <span class="dg-number">改判 #{{ d.id }}</span>
+      <a href="{{ url_for('match_detail', match_id=d.match_id, **{'try': d.try_no}) }}">
+        《{{ d.match_label }}》第 {{ d.try_no }} 次尝试的改判
+      </a>
+    </h2>
+    <div class="dg-meta">
+      <span class="badge override" title="改判入账时间（秒级）">{{ d.created_at }}</span>
+      <span class="dg-winner">
+        改判前胜方：<strong>{{ d.old_winner_name or '—' }}</strong>
+        → 改判后胜方：<strong class="dg-new">{{ d.new_winner_name or '—' }}</strong>
+      </span>
+      <a class="archive-jump" href="{{ url_for('match_detail', match_id=d.match_id, **{'try': d.try_no}) }}">
+        进入该场改判前原存档 →
+      </a>
+    </div>
+    {% if d.note %}<p class="dg-note">改判理由：{{ d.note }}</p>{% endif %}
+  </header>
+
+  <div class="dg-block">
+    <h3>① 这笔改判对应的改判前赛果</h3>
+    {% if g.anchor %}
+    {% set a = g.anchor %}
+    <a class="archive-item anchor-link"
+       data-archive-kind="anchor"
+       data-match-id="{{ a.match_id }}"
+       data-try="{{ a.try_no }}"
+       href="{{ url_for('match_detail', match_id=a.match_id, **{'try': a.try_no}) }}">
+      <span class="ai-title">《{{ a.match_label }}》第 {{ a.try_no }} 次尝试 · 改判前赛果</span>
+      <span class="ai-pair">
+        {% if a.team1_name %}{{ a.team1_name }}{% else %}待定{% endif %}
+        vs
+        {% if a.team2_name %}{{ a.team2_name }}{% else %}待定{% endif %}
+      </span>
+      <span class="ai-result">
+        {% if a.winner_name %}{{ a.winner_name }} 胜{% else %}无登记赛果{% endif %}
+        <span class="event-tag overridden">改判前赛果</span>
+      </span>
+      <span class="ai-note muted">{{ a.reason or '—' }} · 存档于 {{ a.created_at }}</span>
+      <span class="ai-go">点进原存档页 →</span>
+    </a>
+    {% else %}
+    <p class="muted">该笔改判的“改判前赛果”存档未在当前卷中找到（可能来自更早的归档）。</p>
+    {% endif %}
+  </div>
+
+  <div class="dg-block">
+    <h3>② 这笔改判作废的全部下游存档（{{ g.voided|length }} 条）</h3>
+    {% if g.voided %}
+    <ul class="archive-list">
+      {% for h in g.voided %}
+      <li>
+        <a class="archive-item void-archive-link"
+           data-archive-kind="invalidated"
+           data-match-id="{{ h.match_id }}"
+           data-try="{{ h.try_no }}"
+           href="{{ url_for('match_detail', match_id=h.match_id, **{'try': h.try_no}) }}">
+          <span class="ai-title">《{{ h.match_label }}》第 {{ h.try_no }} 次尝试</span>
+          <span class="ai-pair">
+            {% if h.team1_name %}{{ h.team1_name }}{% else %}待定{% endif %}
+            vs
+            {% if h.team2_name %}{{ h.team2_name }}{% else %}待定{% endif %}
+          </span>
+          <span class="ai-result">
+            {% if h.winner_name %}{{ h.winner_name }} 胜{% else %}无登记赛果{% endif %}
+            <span class="event-tag void">原赛果作废</span>
+          </span>
+          <span class="ai-note muted">
+            {{ h.reason or '—' }}
+            {% if h.caused_by_label %}（由《{{ h.caused_by_label }}》引发）{% endif %}
+            · 作废于 {{ h.created_at }}
+          </span>
+          <span class="ai-go">点进原存档页 →</span>
+        </a>
+      </li>
       {% endfor %}
-    </tbody>
-  </table>
+    </ul>
+    {% else %}
+    <p class="muted">
+      本笔改判没有作废任何已开场/已结束的下游存档：下游对阵未发生变化，
+      或受影响场次当时已处于“停赛/待重赛”冻结态（只更新对阵、不新增存档）。
+    </p>
+    {% endif %}
+  </div>
+</section>
+{% else %}
+<section class="card empty-state">
+  {% if voided_id and selected_match %}
+  <p>
+    没有改判作废过《{{ selected_match.label }}》的历史存档。
+    可换一个下游场次筛选，或
+    <a href="{{ url_for('history') }}">查看全部改判</a>、
+    <a href="{{ url_for('history_raw') }}">浏览完整长表</a>。
+  </p>
   {% else %}
-  <p class="muted">暂无记录。所有已开场/已结束的作废场次都会在这里留档。</p>
+  <p>暂无改判记录。所有作废/改判存档也可在
+    <a href="{{ url_for('history_raw') }}">完整长表</a>中查看。</p>
   {% endif %}
 </section>
+{% endfor %}
 
-<section class="card">
-  <h2>裁判改判决定</h2>
-  {% if decisions %}
-  <table>
-    <thead><tr><th>时间</th><th>场次</th><th>尝试</th><th>原胜方</th><th>新胜方</th><th>理由</th></tr></thead>
-    <tbody>
-      {% for d in decisions %}
-      <tr>
-        <td>{{ d.created_at }}</td>
-        <td><a href="{{ url_for('match_detail', match_id=d.match_id, **{'try': d.try_no}) }}">《{{ d.match_label }}》</a></td>
-        <td>{{ d.try_no }}</td>
-        <td>{{ d.old_name }}</td>
-        <td>{{ d.new_name }}</td>
-        <td>{{ d.note or '—' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% else %}
-  <p class="muted">暂无改判。</p>
-  {% endif %}
-</section>
+{% if has_older %}
+<nav class="pagination" aria-label="历史分页">
+  <a class="btn primary pagination-next" rel="next"
+     data-next-before="{{ next_before }}"
+     href="{{ url_for('history') }}?{% if voided_id %}voided={{ voided_id }}&amp;{% endif %}before={{ next_before }}">
+    ← 查看更早的 {{ page_size }} 笔（继续向旧记录查）
+  </a>
+  <span class="muted">游标 <code>before={{ next_before }}</code>：翻页期间新入账的改判不会进入此游标之后的旧页，因此不会跳过或重列原有记录。</span>
+</nav>
+{% elif groups %}
+<nav class="pagination">
+  <span class="muted">已到最早的改判记录。</span>
+  <a class="btn" href="{{ url_for('history') }}{% if voided_id %}?voided={{ voided_id }}{% endif %}">回到最新一页</a>
+</nav>
+{% endif %}
 {% endblock %}

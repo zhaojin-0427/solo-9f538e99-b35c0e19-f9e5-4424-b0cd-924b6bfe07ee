@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 COPY templates ./templates
 COPY static ./static
+COPY scripts ./scripts
 
 RUN mkdir -p /data && useradd --create-home --uid 10001 scoreboard \
     && chown -R scoreboard:scoreboard /data /app

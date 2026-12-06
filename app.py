@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS attempt_history (
     event_type TEXT NOT NULL CHECK (event_type IN ('invalidated', 'overridden')),
     reason TEXT,
     caused_by_match_id INTEGER REFERENCES matches(id),
+    decision_id INTEGER REFERENCES decisions(id),
     created_at TEXT NOT NULL
 );
 
@@ -101,8 +102,11 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_history_match ON attempt_history(match_id, try_no);
+CREATE INDEX IF NOT EXISTS idx_history_caused_by ON attempt_history(caused_by_match_id);
 CREATE INDEX IF NOT EXISTS idx_matches_round ON matches(round, slot);
 """
+
+HISTORY_PAGE_SIZE = 10
 
 
 class UserError(Exception):
@@ -127,6 +131,9 @@ def init_db(path: str) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        ensure_history_schema(conn)
+        with transaction(conn):
+            backfill_decision_links(conn)
     finally:
         conn.close()
 
@@ -141,6 +148,252 @@ def transaction(conn: sqlite3.Connection):
         raise
     else:
         conn.execute("COMMIT")
+
+
+def ensure_history_schema(db: sqlite3.Connection) -> None:
+    """Add the decision linkage column to volumes created by older releases."""
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(attempt_history)")}
+    if "decision_id" not in cols:
+        try:
+            db.execute(
+                "ALTER TABLE attempt_history ADD COLUMN decision_id "
+                "INTEGER REFERENCES decisions(id)"
+            )
+        except sqlite3.OperationalError as exc:  # concurrent first boot of 2 workers
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_history_decision "
+        "ON attempt_history(decision_id)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_history_caused_by "
+        "ON attempt_history(caused_by_match_id)"
+    )
+
+
+def backfill_decision_links(db: sqlite3.Connection) -> dict[str, int]:
+    """Attribute legacy archive rows to the exact reversal that produced them.
+
+    Current writes stamp ``attempt_history.decision_id`` inside the override
+    transaction.  Older volumes only record the causing *match* and a
+    second-resolution timestamp, so two reversals of the same match in the
+    same second are indistinguishable by time.  Entry order is deterministic
+    instead: one override transaction writes its own ``overridden`` anchor
+    first and its invalidated batch immediately afterwards, and
+    ``attempt_history.id`` is a monotonic AUTOINCREMENT.  Consecutive
+    reversals therefore split at the anchor ids.  Idempotent: only NULL
+    links are touched, so running it at every startup (and from the CLI) is
+    safe.
+    """
+    stats = {"anchor": 0, "downstream": 0}
+
+    orphan_anchors = db.execute(
+        """
+        SELECT h.id AS hid,
+               (SELECT d.id FROM decisions d
+                 WHERE d.match_id = h.match_id AND d.try_no = h.try_no
+                 ORDER BY d.id LIMIT 1) AS did
+        FROM attempt_history h
+        WHERE h.event_type = 'overridden' AND h.decision_id IS NULL
+        """
+    ).fetchall()
+    for row in orphan_anchors:
+        if row["did"] is not None:
+            db.execute(
+                "UPDATE attempt_history SET decision_id = ? WHERE id = ?",
+                (row["did"], row["hid"]),
+            )
+            stats["anchor"] += 1
+
+    caused_groups = db.execute(
+        """
+        SELECT DISTINCT h.caused_by_match_id AS mid, m.label AS label
+        FROM attempt_history h
+        JOIN matches m ON m.id = h.caused_by_match_id
+        WHERE h.event_type = 'invalidated' AND h.decision_id IS NULL
+          AND h.caused_by_match_id IS NOT NULL
+        """
+    ).fetchall()
+    for group in caused_groups:
+        mid, label = group["mid"], group["label"]
+        anchors = db.execute(
+            """
+            SELECT h.id AS hid,
+                   COALESCE(
+                       h.decision_id,
+                       (SELECT d.id FROM decisions d
+                         WHERE d.match_id = h.match_id AND d.try_no = h.try_no
+                         ORDER BY d.id LIMIT 1)
+                   ) AS did
+            FROM attempt_history h
+            WHERE h.match_id = ? AND h.event_type = 'overridden'
+            ORDER BY h.id
+            """,
+            (mid,),
+        ).fetchall()
+        anchor_bounds = [(a["hid"], a["did"]) for a in anchors if a["did"] is not None]
+
+        orphans = db.execute(
+            """
+            SELECT id, reason FROM attempt_history
+            WHERE event_type = 'invalidated' AND decision_id IS NULL
+              AND caused_by_match_id = ?
+            ORDER BY id
+            """,
+            (mid,),
+        ).fetchall()
+        override_marker = f"《{label}》改判"
+        for row in orphans:
+            reason = row["reason"] or ""
+            # Cascades triggered by ordinary result reports use a different
+            # reason template and belong to no decision.
+            if override_marker not in reason or not anchor_bounds:
+                continue
+            chosen: int | None = None
+            for anchor_id, decision_id in anchor_bounds:
+                if anchor_id < row["id"]:
+                    chosen = decision_id
+                else:
+                    break
+            if chosen is not None:
+                db.execute(
+                    "UPDATE attempt_history SET decision_id = ? WHERE id = ?",
+                    (chosen, row["id"]),
+                )
+                stats["downstream"] += 1
+    return stats
+
+
+def parse_voided_filter(db: sqlite3.Connection, raw: str | None) -> int | None:
+    """Resolve a ``?voided=`` value to an existing match id (id or label)."""
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        candidate = int(text)
+    except ValueError:
+        row = db.execute(
+            "SELECT id FROM matches WHERE label = ? ORDER BY id LIMIT 1", (text,)
+        ).fetchone()
+        return row["id"] if row else None
+    if db.execute("SELECT 1 FROM matches WHERE id = ?", (candidate,)).fetchone():
+        return candidate
+    return None
+
+
+def decision_filter_clause(
+    voided_match_id: int | None,
+) -> tuple[str, list[Any]]:
+    """SQL predicate selecting decisions that voided the given match archive."""
+    if voided_match_id is None:
+        return "", []
+    return (
+        " AND EXISTS (SELECT 1 FROM attempt_history hv "
+        "WHERE hv.decision_id = d.id AND hv.event_type = 'invalidated' "
+        "AND hv.match_id = ?)"
+    ), [voided_match_id]
+
+
+def query_decision_page(
+    db: sqlite3.Connection,
+    *,
+    voided_match_id: int | None = None,
+    before_id: int | None = None,
+    offset: int = 0,
+    limit: int = HISTORY_PAGE_SIZE,
+) -> list[dict[str, Any]]:
+    """One page of reversals in entry order (decisions.id DESC).
+
+    Cursor pagination (``before_id``) stays stable while newer reversals are
+    inserted: the cursor only references older ids.  ``offset`` is provided
+    for conventional ``?page=N`` access.
+    """
+    clause, params = decision_filter_clause(voided_match_id)
+    if before_id is not None:
+        clause += " AND d.id < ?"
+        params.append(before_id)
+    sql = (
+        "SELECT d.*, m.label AS match_label, "
+        "o.name AS old_winner_name, n.name AS new_winner_name "
+        "FROM decisions d "
+        "JOIN matches m ON m.id = d.match_id "
+        "LEFT JOIN teams o ON o.id = d.old_winner_id "
+        "LEFT JOIN teams n ON n.id = d.new_winner_id "
+        "WHERE 1 = 1" + clause +
+        " ORDER BY d.id DESC LIMIT ? OFFSET ?"
+    )
+    return [dict(r) for r in db.execute(sql, [*params, limit, offset]).fetchall()]
+
+
+def count_decisions(db: sqlite3.Connection, voided_match_id: int | None = None) -> int:
+    clause, params = decision_filter_clause(voided_match_id)
+    return db.execute(
+        f"SELECT COUNT(*) AS n FROM decisions d WHERE 1 = 1{clause}", params
+    ).fetchone()["n"]
+
+
+def count_newer_decisions(
+    db: sqlite3.Connection, *, voided_match_id: int | None, first_id: int
+) -> int:
+    clause, params = decision_filter_clause(voided_match_id)
+    return db.execute(
+        f"SELECT COUNT(*) AS n FROM decisions d WHERE 1 = 1{clause} "
+        "AND d.id > ?",
+        [*params, first_id],
+    ).fetchone()["n"]
+
+
+def has_older_decisions(
+    db: sqlite3.Connection, *, voided_match_id: int | None, last_id: int
+) -> bool:
+    clause, params = decision_filter_clause(voided_match_id)
+    return db.execute(
+        f"SELECT 1 FROM decisions d WHERE 1 = 1{clause} AND d.id < ? LIMIT 1",
+        [*params, last_id],
+    ).fetchone() is not None
+
+
+def fetch_decision_groups(
+    db: sqlite3.Connection, decisions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Fetch only the pre-reversal result and voided archives for this page."""
+    groups: dict[int, dict[str, Any]] = {
+        d["id"]: {"decision": d, "anchor": None, "voided": []} for d in decisions
+    }
+    if not decisions:
+        return []
+    placeholders = ",".join("?" for _ in decisions)
+    rows = db.execute(
+        f"""
+        SELECT h.id AS h_id, h.decision_id, h.match_id, h.try_no,
+               h.team1_id, h.team2_id, h.winner_id, h.status_at_end,
+               h.result_note, h.event_type, h.reason,
+               h.caused_by_match_id, h.created_at,
+               m.label AS match_label,
+               t1.name AS team1_name, t2.name AS team2_name,
+               w.name AS winner_name, c.label AS caused_by_label
+        FROM attempt_history h
+        JOIN matches m ON m.id = h.match_id
+        LEFT JOIN teams t1 ON t1.id = h.team1_id
+        LEFT JOIN teams t2 ON t2.id = h.team2_id
+        LEFT JOIN teams w ON w.id = h.winner_id
+        LEFT JOIN matches c ON c.id = h.caused_by_match_id
+        WHERE h.decision_id IN ({placeholders})
+        ORDER BY h.id
+        """,
+        [d["id"] for d in decisions],
+    ).fetchall()
+    for row in rows:
+        group = groups.get(row["decision_id"])
+        if group is None:
+            continue
+        item = dict(row)
+        if row["event_type"] == "overridden" and group["anchor"] is None:
+            group["anchor"] = item
+        elif row["event_type"] == "invalidated":
+            group["voided"].append(item)
+    return [groups[d["id"]] for d in decisions]
 
 
 def create_app(test_config: dict[str, Any] | None = None) -> Flask:
@@ -224,12 +477,14 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         event_type: str,
         reason: str,
         caused_by: int | None,
+        decision_id: int | None = None,
     ) -> None:
         db.execute(
             "INSERT INTO attempt_history "
             "(match_id, try_no, team1_id, team2_id, winner_id, status_at_end, "
-            " result_note, event_type, reason, caused_by_match_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " result_note, event_type, reason, caused_by_match_id, created_at, "
+            " decision_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 match["id"],
                 match["try_no"],
@@ -242,6 +497,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 reason,
                 caused_by,
                 utc_now(),
+                decision_id,
             ),
         )
 
@@ -263,12 +519,15 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         reason: str,
         caused_by: int | None,
         is_override: bool = False,
+        decision_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Re-derive every pair from current winners and void changed attempts.
 
         Rounds are processed in order so clearing an invalidated winner
         immediately propagates to the next round.  Only attempts that were
         started/finished are archived; an unplayed pairing is simply refreshed.
+        When triggered by an override, every archive is stamped with that
+        decision id so each reversal owns exactly its own voided batch.
         """
         state = {m["id"]: m for m in all_matches(db)}
         affected: list[dict[str, Any]] = []
@@ -285,7 +544,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             action: str
 
             if old_status in ("live", "completed"):
-                archive_attempt(db, match, "invalidated", reason, caused_by)
+                archive_attempt(
+                    db, match, "invalidated", reason, caused_by,
+                    decision_id=decision_id,
+                )
                 new_try = match["try_no"] + 1
                 new_status = "replay" if exp1 and exp2 else "stopped"
                 winner = None
@@ -718,18 +980,22 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     raise UserError("新胜方与原胜方相同，无需改判。")
                 note = (request.form.get("note") or "").strip()[:500]
                 old_winner = current["winner_id"]
+                # Insert the decision first so the pre-override archive and
+                # every downstream voided archive can carry its exact id.
+                decision_cursor = db.execute(
+                    "INSERT INTO decisions "
+                    "(match_id, try_no, old_winner_id, new_winner_id, note, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (match_id, current["try_no"], old_winner, new_winner, note or None, utc_now()),
+                )
+                decision_id = decision_cursor.lastrowid
                 archive_attempt(
                     db,
                     current,
                     "overridden",
                     note or "裁判改判",
                     None,
-                )
-                db.execute(
-                    "INSERT INTO decisions "
-                    "(match_id, try_no, old_winner_id, new_winner_id, note, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (match_id, current["try_no"], old_winner, new_winner, note or None, utc_now()),
+                    decision_id=decision_id,
                 )
                 # The overridden result becomes its own archived attempt; the
                 # match continues as a new, completed attempt with the new winner.
@@ -749,6 +1015,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                     reason=f"《{current['label']}》改判，晋级路线重算",
                     caused_by=match_id,
                     is_override=True,
+                    decision_id=decision_id,
                 )
             names = team_map(db)
             extra = summarize_affected(affected, names)
@@ -782,7 +1049,83 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     @require_tournament
     def history():
         db = get_db()
-        names = team_map(db)
+        raw_voided = request.args.get("voided")
+        if raw_voided is None:
+            # Accept a few descriptive aliases for direct volume/CLI links.
+            raw_voided = (
+                request.args.get("voided_match")
+                or request.args.get("match_id")
+                or request.args.get("downstream")
+            )
+        voided_id = parse_voided_filter(db, raw_voided)
+
+        before_id = request.args.get("before", type=int)
+        page_no = request.args.get("page", type=int)
+        offset = 0
+        if before_id is None and page_no and page_no > 1:
+            offset = (page_no - 1) * HISTORY_PAGE_SIZE
+
+        decisions = query_decision_page(
+            db,
+            voided_match_id=voided_id,
+            before_id=before_id,
+            offset=offset,
+            limit=HISTORY_PAGE_SIZE,
+        )
+        # Only the page's decisions are expanded into their result/archive rows.
+        groups = fetch_decision_groups(db, decisions)
+
+        total = count_decisions(db, voided_match_id=voided_id)
+        first_id = decisions[0]["id"] if decisions else None
+        last_id = decisions[-1]["id"] if decisions else None
+        range_start = (
+            count_newer_decisions(
+                db, voided_match_id=voided_id, first_id=first_id
+            )
+            + 1
+            if decisions and first_id is not None
+            else 0
+        )
+        range_end = range_start + len(decisions) - 1 if decisions else 0
+        has_older = bool(
+            decisions
+            and last_id is not None
+            and has_older_decisions(
+                db, voided_match_id=voided_id, last_id=last_id
+            )
+        )
+
+        match_options = all_matches(db)
+        void_counts = {
+            r["match_id"]: r["n"]
+            for r in db.execute(
+                "SELECT match_id, COUNT(*) AS n FROM attempt_history "
+                "WHERE event_type = 'invalidated' GROUP BY match_id"
+            ).fetchall()
+        }
+        selected_match = next(
+            (m for m in match_options if m["id"] == voided_id), None
+        )
+        return render_template(
+            "history.html",
+            groups=groups,
+            voided_id=voided_id,
+            selected_match=selected_match,
+            match_options=match_options,
+            void_counts=void_counts,
+            total=total,
+            range_start=range_start,
+            range_end=range_end,
+            next_before=last_id,
+            has_older=has_older,
+            page_size=HISTORY_PAGE_SIZE,
+        )
+
+    @app.get("/history/raw")
+    @require_tournament
+    def history_raw():
+        """The original two full long tables, kept for exhaustive browsing."""
+        db = get_db()
         rows = db.execute(
             "SELECT h.*, m.label AS match_label, t1.name AS team1_name, "
             "t2.name AS team2_name, w.name AS winner_name, c.label AS caused_by_label "
@@ -801,7 +1144,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "LEFT JOIN teams n ON n.id = d.new_winner_id "
             "ORDER BY d.id DESC"
         ).fetchall()
-        return render_template("history.html", rows=rows, decisions=decisions, teams=names)
+        return render_template("history_raw.html", rows=rows, decisions=decisions)
 
     return app
 

@@ -13,6 +13,9 @@
   这是《{{ match.label }}》第 {{ view_try }} 次尝试的存档页。该次尝试的赛果已因改判/换队作废，
   <strong>原对阵与原赛果仅供查询，本页不能报分、不能开赛、不能重开</strong>。
   如需处理当前版本，请 <a href="{{ url_for('match_detail', match_id=match.id, **{'try': match.try_no}) }}">进入当前第 {{ match.try_no }} 次尝试</a>。
+  <br>想查这一场是被哪笔改判作废的？
+  <a href="{{ url_for('history') }}?voided={{ match.id }}">在改判溯源页按《{{ match.label }}》筛选</a>
+  （列出该笔改判、改判前赛果及其全部作废存档）。
 </div>
 {% endif %}
 
